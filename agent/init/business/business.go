@@ -39,6 +39,9 @@ func syncTask() {
 	if err := service.NewITaskService().SyncForRestart(); err != nil {
 		global.LOG.Errorf("sync task status error : %s", err.Error())
 	}
+	if err := service.SyncRemoteAppStoreIfEmpty(); err != nil {
+		global.LOG.Errorf("sync remote App Store catalog on startup failed: %v", err)
+	}
 }
 
 func initAcmeAccount() {

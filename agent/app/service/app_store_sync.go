@@ -70,7 +70,11 @@ func getAppStoreUpdate() (*response.AppUpdateRes, error) {
 			return nil, fmt.Errorf("invalid stored App Store version marker: %w", err)
 		}
 	}
-	if setting.AppStoreLastModified == "" || lastModified != res.AppStoreLastModified {
+	remoteApp, err := appRepo.GetFirst(appRepo.WithResource(constant.AppResourceRemote))
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	if appStoreCatalogNeedsSync(remoteApp.ID != 0, setting.AppStoreLastModified, lastModified) {
 		res.CanUpdate = true
 		return res, nil
 	}
@@ -87,6 +91,10 @@ func getAppStoreUpdate() (*response.AppUpdateRes, error) {
 	}
 	res.AppList = list
 	return res, nil
+}
+
+func appStoreCatalogNeedsSync(hasRemoteApps bool, storedLastModified string, remoteLastModified int) bool {
+	return !hasRemoteApps || storedLastModified == "" || storedLastModified != strconv.Itoa(remoteLastModified)
 }
 
 func requireSupportedAppStoreVersion(minimum, current string) error {
@@ -180,6 +188,30 @@ func (a AppService) syncAppStore(taskID string) error {
 		}
 	}()
 	return nil
+}
+
+func SyncRemoteAppStoreIfEmpty() error {
+	if global.CONF.Base.IsOffline || xpack.MultiNodeProvider.IsUseCustomApp() {
+		return nil
+	}
+	_, err := appRepo.GetFirst(appRepo.WithResource(constant.AppResourceRemote))
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("check remote App Store catalog: %w", err)
+	}
+	if err == nil {
+		return nil
+	}
+	settingService := NewISettingService()
+	setting, err := settingService.GetSettingInfo()
+	if err != nil {
+		return fmt.Errorf("read App Store sync status: %w", err)
+	}
+	if setting.AppStoreSyncStatus == constant.StatusSyncing {
+		if err := settingService.Update("AppStoreSyncStatus", constant.StatusError); err != nil {
+			return fmt.Errorf("reset interrupted App Store sync status: %w", err)
+		}
+	}
+	return (AppService{}).syncAppStore("")
 }
 
 func (a AppService) syncAppStoreCatalog(t *task.Task) error {

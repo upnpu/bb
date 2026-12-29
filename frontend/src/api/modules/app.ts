@@ -8,6 +8,10 @@ export const syncLocalApp = (req: App.AppStoreSync) => {
     return http.post('apps/sync/local', req);
 };
 
+export const syncRemoteAppStore = (req: App.AppStoreSync) => {
+    return http.post('apps/sync/remote', req);
+};
+
 export const searchApp = (req: App.AppReq) => {
     return http.post<App.AppResPage>('apps/search', req);
 };

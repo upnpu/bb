@@ -68,6 +68,29 @@ func TestSyncAppStoreDetailsBuildsOfficialPackageURLs(t *testing.T) {
 	}
 }
 
+func TestAppStoreCatalogNeedsSyncWhenEmpty(t *testing.T) {
+	tests := []struct {
+		name               string
+		hasRemoteApps      bool
+		storedLastModified string
+		remoteLastModified int
+		want               bool
+	}{
+		{name: "empty catalog with matching marker", storedLastModified: "42", remoteLastModified: 42, want: true},
+		{name: "missing marker", hasRemoteApps: true, remoteLastModified: 42, want: true},
+		{name: "changed marker", hasRemoteApps: true, storedLastModified: "41", remoteLastModified: 42, want: true},
+		{name: "current catalog", hasRemoteApps: true, storedLastModified: "42", remoteLastModified: 42, want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := appStoreCatalogNeedsSync(test.hasRemoteApps, test.storedLastModified, test.remoteLastModified); got != test.want {
+				t.Fatalf("appStoreCatalogNeedsSync() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestAppStoreSyncPreservesLocalKeyCollisions(t *testing.T) {
 	oldRemote := model.App{
 		BaseModel: model.BaseModel{ID: 10},

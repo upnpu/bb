@@ -6,6 +6,16 @@
                 <Tags @change="changeTag" />
             </template>
             <template #leftToolBar>
+                <el-button
+                    v-if="!isOffline && !syncCustomAppstore"
+                    v-permission
+                    @click="syncRemote"
+                    type="primary"
+                    plain
+                    :disabled="syncing"
+                >
+                    {{ $t('app.syncAppList') }}
+                </el-button>
                 <el-button v-if="syncCustomAppstore" v-permission @click="sync" type="primary" plain :disabled="syncing">
                     {{ $t('app.syncCustomApp') }}
                 </el-button>
@@ -64,6 +74,7 @@ import { App } from '@/api/interface/app';
 import { toRef, onMounted, reactive, ref } from 'vue';
 import {
     searchApp,
+    syncRemoteAppStore,
     syncCutomAppStore,
     syncLocalApp,
     getCurrentNodeCustomAppConfig,
@@ -168,6 +179,22 @@ const openDetail = (key: string) => {
 
 const openTaskLog = (taskID: string) => {
     taskLogRef.value.openWithTaskID(taskID);
+};
+
+const syncRemote = async () => {
+    const taskID = newUUID();
+    syncing.value = true;
+    try {
+        const res = await syncRemoteAppStore({ taskID });
+        if (res.message !== '' && res.message !== 'success') {
+            MsgSuccess(res.message);
+        } else {
+            openTaskLog(taskID);
+        }
+        search(req);
+    } finally {
+        syncing.value = false;
+    }
 };
 
 const sync = async () => {
