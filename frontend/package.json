@@ -71,7 +71,7 @@
         "autoprefixer": "^10.6.1",
         "esbuild": "^0.28.2",
         "eslint": "^10.8.0",
-        "eslint-config-prettier": "^10.1.8",
+        "eslint-config-prettier": "^10.2.0",
         "eslint-plugin-prettier": "^5.5.6",
         "eslint-plugin-vue": "^10.10.0",
         "lint-staged": "^17.6.0",
