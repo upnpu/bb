@@ -65,8 +65,6 @@ dist/
 1panel.service
 install.sh
 quick_start.sh
-!.github/package/linux/1pctl
-!.github/package/linux/install.sh
 cmd/server/fileList.txt
 .fileList.txt
 1Panel.code-workspace

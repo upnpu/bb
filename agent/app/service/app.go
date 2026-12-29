@@ -5,11 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -28,24 +31,16 @@ import (
 	"github.com/1Panel-dev/1Panel/agent/utils/common"
 	"github.com/1Panel-dev/1Panel/agent/utils/docker"
 	"github.com/1Panel-dev/1Panel/agent/utils/files"
+	"github.com/1Panel-dev/1Panel/agent/utils/req_helper"
+	"github.com/1Panel-dev/1Panel/agent/utils/xpack"
 	"gopkg.in/yaml.v3"
 )
 
-func requireSupportedApp(app model.App) error {
-	switch app.Resource {
-	case constant.AppResourceRemote, constant.AppResourceLocal, constant.AppResourceCustom:
-		return nil
-	default:
-		return fmt.Errorf("unsupported application resource %q", app.Resource)
-	}
-}
-
-func requireAvailableAppDetail(app model.App, detail model.AppDetail) error {
-	if app.Resource == constant.AppResourceRemote && detail.Status != constant.AppNormal {
-		return buserr.New("ErrAppVersionUnavailable")
-	}
-	return nil
-}
+var (
+	appStoreSyncMu  sync.Mutex
+	appStoreSyncing bool
+	appStoreRepoURL = global.AppRepoURL
+)
 
 type AppService struct {
 }
@@ -75,14 +70,8 @@ func NewIAppService() IAppService {
 }
 
 func (a AppService) PageApp(ctx *gin.Context, req request.AppSearch) (*response.AppRes, error) {
-	if req.Resource != "" && req.Resource != "all" && req.Resource != constant.AppResourceRemote && req.Resource != constant.AppResourceLocal && req.Resource != constant.AppResourceCustom {
-		return nil, fmt.Errorf("unsupported application resource %q", req.Resource)
-	}
 	var opts []repo.DBOption
 	opts = append(opts, appRepo.OrderByRecommend())
-	if req.Resource == "" || req.Resource == "all" {
-		opts = append(opts, appRepo.WithSupportedResources())
-	}
 	if req.Name != "" {
 		opts = append(opts, appRepo.WithByLikeName(strings.TrimSpace(req.Name)))
 	}
@@ -144,15 +133,11 @@ func (a AppService) PageApp(ctx *gin.Context, req request.AppSearch) (*response.
 				continue
 			}
 		}
-		icon := appicon.RemoteURL(ap.Icon)
-		if ap.Resource == constant.AppResourceRemote && !isOfficialAppStoreURL(ap.Icon) {
-			icon = ""
-		}
 		appDTO := &response.AppItem{
 			ID:                  ap.ID,
 			Name:                ap.Name,
 			Key:                 ap.Key,
-			Icon:                icon,
+			Icon:                appicon.RemoteURL(ap.Icon),
 			Limit:               ap.Limit,
 			Recommend:           ap.Recommend,
 			Description:         ap.GetDescription(ctx),
@@ -190,20 +175,6 @@ func (a AppService) PageApp(ctx *gin.Context, req request.AppSearch) (*response.
 }
 
 func (a AppService) GetAppTags(ctx *gin.Context) ([]response.TagDTO, error) {
-	apps, err := appRepo.GetBy(appRepo.WithSupportedResources())
-	if err != nil {
-		return nil, err
-	}
-	tagIDs := make(map[uint]struct{})
-	for _, app := range apps {
-		appTags, err := appTagRepo.GetByAppId(app.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, appTag := range appTags {
-			tagIDs[appTag.TagId] = struct{}{}
-		}
-	}
 	tags, err := tagRepo.All()
 	if err != nil {
 		return nil, err
@@ -211,9 +182,6 @@ func (a AppService) GetAppTags(ctx *gin.Context) ([]response.TagDTO, error) {
 	var res []response.TagDTO
 	lang := strings.ToLower(common.GetLang(ctx))
 	for _, tag := range tags {
-		if _, ok := tagIDs[tag.ID]; !ok {
-			continue
-		}
 		tagDTO := response.TagDTO{
 			ID:  tag.ID,
 			Key: tag.Key,
@@ -237,19 +205,13 @@ func (a AppService) GetApp(ctx *gin.Context, key string) (*response.AppDTO, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := requireSupportedApp(app); err != nil {
-		return nil, err
-	}
-	if app.Resource == constant.AppResourceRemote && !isOfficialAppStoreURL(app.Icon) {
-		app.Icon = ""
-	}
 	appDTO.App = app
 	appDTO.App.Description = app.GetDescription(ctx)
 	details, err := appDetailRepo.GetBy(appDetailRepo.WithAppId(app.ID))
 	if err != nil {
 		return nil, err
 	}
-	appDTO.Versions = getAppVersions(app, details)
+	appDTO.Versions = getAppVersions(key, details)
 	tags, err := getAppTags(app.ID, strings.ToLower(common.GetLang(ctx)))
 	if err != nil {
 		return nil, err
@@ -264,14 +226,8 @@ func (a AppService) GetAppDetailByKey(appKey, version string) (response.AppDetai
 	if err != nil {
 		return appDetailDTO, err
 	}
-	if err := requireSupportedApp(app); err != nil {
-		return appDetailDTO, err
-	}
 	appDetail, err := appDetailRepo.GetFirst(appDetailRepo.WithAppId(app.ID), appDetailRepo.WithVersion(version))
 	if err != nil {
-		return appDetailDTO, err
-	}
-	if err := requireAvailableAppDetail(app, appDetail); err != nil {
 		return appDetailDTO, err
 	}
 	appDetailDTO.ID = appDetail.ID
@@ -292,12 +248,6 @@ func (a AppService) GetAppDetail(appID uint, version, appType string) (response.
 	if err != nil {
 		return appDetailDTO, err
 	}
-	if err := requireSupportedApp(app); err != nil {
-		return appDetailDTO, err
-	}
-	if err := requireAvailableAppDetail(app, detail); err != nil {
-		return appDetailDTO, err
-	}
 	appDetailDTO.AppDetail = detail
 	appDetailDTO.Enable = true
 
@@ -309,6 +259,10 @@ func (a AppService) GetAppDetail(appID uint, version, appType string) (response.
 			return appDetailDTO, err
 		}
 		packageReady := err == nil
+		if packageReady && app.Resource == constant.AppResourceRemote {
+			detail.Update = false
+			appDetailDTO.Update = false
+		}
 		if packageReady && strings.TrimSpace(detail.DockerCompose) == "" {
 			compose, err := fileOp.GetContent(filepath.Join(versionPath, "docker-compose.yml"))
 			if err != nil {
@@ -321,18 +275,25 @@ func (a AppService) GetAppDetail(appID uint, version, appType string) (response.
 		switch app.Type {
 		case constant.RuntimePHP:
 			paramMap := make(map[string]interface{})
-			paramsPath := filepath.Join(versionPath, "data.yml")
-			if !fileOp.Stat(paramsPath) {
-				return appDetailDTO, buserr.WithDetail("ErrFileNotExist", paramsPath, nil)
+			if app.Resource == constant.AppResourceRemote {
+				if err = json.Unmarshal([]byte(detail.Params), &paramMap); err != nil {
+					return appDetailDTO, err
+				}
+				appDetailDTO.Params = paramMap
+			} else {
+				paramsPath := filepath.Join(versionPath, "data.yml")
+				if !fileOp.Stat(paramsPath) {
+					return appDetailDTO, buserr.WithDetail("ErrFileNotExist", paramsPath, nil)
+				}
+				param, err := fileOp.GetContent(paramsPath)
+				if err != nil {
+					return appDetailDTO, err
+				}
+				if err = yaml.Unmarshal(param, &paramMap); err != nil {
+					return appDetailDTO, err
+				}
+				appDetailDTO.Params = paramMap["additionalProperties"]
 			}
-			param, err := fileOp.GetContent(paramsPath)
-			if err != nil {
-				return appDetailDTO, err
-			}
-			if err = yaml.Unmarshal(param, &paramMap); err != nil {
-				return appDetailDTO, err
-			}
-			appDetailDTO.Params = paramMap["additionalProperties"]
 			composePath := filepath.Join(versionPath, "docker-compose.yml")
 			if !fileOp.Stat(composePath) {
 				return appDetailDTO, buserr.WithDetail("ErrFileNotExist", composePath, nil)
@@ -365,7 +326,6 @@ func (a AppService) GetAppDetail(appID uint, version, appType string) (response.
 	if err := ensureAppDetailCompose(app, &detail); err != nil {
 		return appDetailDTO, err
 	}
-	appDetailDTO.AppDetail = detail
 	appDetailDTO.DockerCompose = detail.DockerCompose
 
 	appDetailDTO.HostMode = isHostModel(appDetailDTO.DockerCompose)
@@ -387,12 +347,6 @@ func (a AppService) GetAppDetailByID(id uint) (*response.AppDetailDTO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := requireSupportedApp(app); err != nil {
-		return nil, err
-	}
-	if err := requireAvailableAppDetail(app, appDetail); err != nil {
-		return nil, err
-	}
 	if err := ensureAppDetailCompose(app, &appDetail); err != nil {
 		return nil, err
 	}
@@ -411,6 +365,10 @@ func (a AppService) Install(req request.AppInstallCreate, executeScript bool) (a
 }
 
 func (a AppService) InstallWithHooks(req request.AppInstallCreate, executeScript bool, hooks *AppInstallHooks) (appInstall *model.AppInstall, err error) {
+	if err = docker.CreateDefaultDockerNetwork(); err != nil {
+		err = buserr.WithDetail("Err1PanelNetworkFailed", err.Error(), nil)
+		return
+	}
 	if list, _ := appInstallRepo.ListBy(context.Background(), repo.WithByLowerName(req.Name)); len(list) > 0 {
 		err = buserr.New("ErrAppNameExist")
 		return
@@ -427,16 +385,6 @@ func (a AppService) InstallWithHooks(req request.AppInstallCreate, executeScript
 	}
 	app, err = appRepo.GetFirst(repo.WithByID(appDetail.AppId))
 	if err != nil {
-		return
-	}
-	if err = requireSupportedApp(app); err != nil {
-		return
-	}
-	if err = requireAvailableAppDetail(app, appDetail); err != nil {
-		return
-	}
-	if err = docker.CreateDefaultDockerNetwork(); err != nil {
-		err = buserr.WithDetail("Err1PanelNetworkFailed", err.Error(), nil)
 		return
 	}
 	if DatabaseKeys[app.Key] > 0 {
@@ -898,11 +846,183 @@ func (a AppService) SyncAppListFromLocal(TaskID string) {
 }
 
 func (a AppService) GetAppUpdate() (*response.AppUpdateRes, error) {
-	return getAppStoreUpdate()
+	res := &response.AppUpdateRes{
+		CanUpdate: false,
+	}
+	mysql, _ := appRepo.GetFirst(appRepo.WithKey("mysql"))
+	if !mysql.BatchInstallSupport {
+		res.CanUpdate = true
+		return res, nil
+	}
+
+	versionUrl := fmt.Sprintf("%s/%s/1panel.json.version.txt", appStoreRepoURL(), global.CONF.Base.Mode)
+	_, versionRes, err := req_helper.HandleRequest(versionUrl, http.MethodGet, constant.TimeOut20s)
+	if err != nil {
+		return nil, err
+	}
+	lastModifiedStr := string(versionRes)
+	lastModified, err := strconv.Atoi(lastModifiedStr)
+	if err != nil {
+		return nil, err
+	}
+	setting, err := NewISettingService().GetSettingInfo()
+	if err != nil {
+		return nil, err
+	}
+	if setting.AppStoreSyncStatus == constant.StatusSyncing {
+		res.IsSyncing = true
+		return res, nil
+	}
+
+	appStoreLastModified, _ := strconv.Atoi(setting.AppStoreLastModified)
+	res.AppStoreLastModified = appStoreLastModified
+	if setting.AppStoreLastModified == "" || lastModified != appStoreLastModified {
+		res.CanUpdate = true
+		return res, err
+	}
+	list, err := readAppList()
+	if err != nil || list.LastModified != lastModified {
+		list, err = getAppList()
+	}
+	if err != nil {
+		return res, err
+	}
+	if list.Extra.Version != "" && setting.SystemVersion != list.Extra.Version && !common.CompareVersion(setting.SystemVersion, list.Extra.Version) {
+		global.LOG.Errorf("The current version %s is too low to synchronize with the App Store. The minimum required version is %s", setting.SystemVersion, list.Extra.Version)
+		return nil, buserr.New("ErrVersionTooLow")
+	}
+	res.AppList = list
+	return res, nil
+}
+
+func getAppFromRepo(downloadPath string) error {
+	downloadUrl := downloadPath
+	global.LOG.Infof("[AppStore] download file from %s", downloadUrl)
+	fileOp := files.NewFileOp()
+	packagePath := filepath.Join(global.Dir.ResourceDir, filepath.Base(downloadUrl))
+	if err := files.DownloadFileWithProxy(downloadUrl, packagePath); err != nil {
+		return err
+	}
+
+	if err := fileOp.Decompress(context.Background(), packagePath, global.Dir.ResourceDir, files.SdkZip, ""); err != nil {
+		return err
+	}
+	defer func() {
+		_ = fileOp.DeleteFile(packagePath)
+	}()
+	return nil
+}
+
+func getAppList() (*dto.AppList, error) {
+	if err := getAppFromRepo(fmt.Sprintf("%s/%s/1panel.json.zip", appStoreRepoURL(), global.CONF.Base.Mode)); err != nil {
+		return nil, err
+	}
+	return readAppList()
+}
+
+func readAppList() (*dto.AppList, error) {
+	listFile := filepath.Join(global.Dir.ResourceDir, "1panel.json")
+	data, err := os.ReadFile(listFile)
+	if err != nil {
+		return nil, err
+	}
+	list := &dto.AppList{}
+	if err = json.Unmarshal(data, list); err != nil {
+		return nil, err
+	}
+
+	return list, nil
+}
+
+func deleteCustomApp() {
+	installs, err := appInstallRepo.ListBy(context.Background())
+	if err != nil {
+		global.LOG.Errorf("[AppStore] deleteCustomApp: failed to list installs, skipping: %v", err)
+		return
+	}
+	var appIDS []uint
+	for _, install := range installs {
+		appIDS = append(appIDS, install.AppId)
+	}
+	var ops []repo.DBOption
+	if len(appIDS) > 0 {
+		ops = append(ops, repo.WithByIDNotIn(appIDS))
+	}
+	apps, err := appRepo.GetBy(ops...)
+	if err != nil {
+		global.LOG.Errorf("[AppStore] deleteCustomApp: failed to get apps, skipping: %v", err)
+		return
+	}
+	var deleteIDS []uint
+	for _, app := range apps {
+		if app.Resource == constant.AppResourceCustom {
+			deleteIDS = append(deleteIDS, app.ID)
+		}
+	}
+	if len(deleteIDS) == 0 {
+		return
+	}
+	if err = appRepo.DeleteByIDs(context.Background(), deleteIDS); err != nil {
+		global.LOG.Errorf("[AppStore] deleteCustomApp: failed to delete apps: %v", err)
+	}
+	if err = appDetailRepo.DeleteByAppIds(context.Background(), deleteIDS); err != nil {
+		global.LOG.Errorf("[AppStore] deleteCustomApp: failed to delete app details: %v", err)
+	}
 }
 
 func (a AppService) SyncAppListFromRemote(taskID string) (err error) {
-	return a.syncAppStore(taskID)
+	if xpack.MultiNodeProvider.IsUseCustomApp() {
+		return nil
+	}
+
+	appStoreSyncMu.Lock()
+	global.LOG.Info("[AppStore] sync app from remote task create start")
+	if appStoreSyncing {
+		appStoreSyncMu.Unlock()
+		global.LOG.Info("[AppStore] sync already in progress, skipping")
+		return nil
+	}
+	appStoreSyncing = true
+	appStoreSyncMu.Unlock()
+
+	syncTask, err := task.NewTaskWithOps(i18n.GetMsgByKey("App"), task.TaskSync, task.TaskScopeAppStore, taskID, 0)
+	if err != nil {
+		appStoreSyncMu.Lock()
+		appStoreSyncing = false
+		appStoreSyncMu.Unlock()
+		return err
+	}
+
+	var sharedCtx *appSyncContext
+
+	syncTask.AddSubTask(task.GetTaskName(i18n.GetMsgByKey("App"), task.TaskSync, task.TaskScopeAppStore), a.createSyncAppStoreTask(&sharedCtx), nil)
+	syncTask.AddSubTask(i18n.GetMsgByKey("SyncAppDetail"), a.createSyncAppStoreMetaTask(&sharedCtx), nil)
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				global.LOG.Errorf("[AppStore] sync goroutine recovered from panic: %v", r)
+				if updateErr := NewISettingService().Update("AppStoreSyncStatus", constant.StatusError); updateErr != nil {
+					global.LOG.Warnf("[AppStore] failed to update sync status after panic: %v", updateErr)
+				}
+			}
+			appStoreSyncMu.Lock()
+			appStoreSyncing = false
+			appStoreSyncMu.Unlock()
+		}()
+		if err := syncTask.Execute(); err != nil {
+			if updateErr := NewISettingService().Update("AppStoreLastModified", "0"); updateErr != nil {
+				global.LOG.Warnf("[AppStore] failed to reset last modified: %v", updateErr)
+			}
+			if updateErr := NewISettingService().Update("AppStoreSyncStatus", constant.StatusError); updateErr != nil {
+				global.LOG.Warnf("[AppStore] failed to update sync status to error: %v", updateErr)
+			}
+			return
+		}
+	}()
+
+	global.LOG.Info("[AppStore] sync app from remote task create ok")
+	return nil
 }
 
 func (a AppService) GetAppIcon(key string) ([]byte, string, string, error) {
@@ -912,13 +1032,6 @@ func (a AppService) GetAppIcon(key string) ([]byte, string, string, error) {
 	}
 
 	if appicon.IsRemoteURL(app.Icon) {
-		if app.Resource == constant.AppResourceRemote {
-			if !isOfficialAppStoreURL(app.Icon) {
-				return nil, "", "", fmt.Errorf("remote application icon URL is not from the official 1Panel App Store")
-			}
-		} else if !app.IsCustomApp() {
-			return nil, "", "", fmt.Errorf("remote application icons are only allowed for custom apps or the official App Store")
-		}
 		return nil, app.Icon, "", nil
 	}
 

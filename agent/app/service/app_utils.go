@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -37,6 +38,7 @@ import (
 	"github.com/1Panel-dev/1Panel/agent/utils/nginx"
 	"github.com/1Panel-dev/1Panel/agent/utils/nginx/parser"
 	"github.com/1Panel-dev/1Panel/agent/utils/re"
+	"github.com/1Panel-dev/1Panel/agent/utils/req_helper"
 	"github.com/1Panel-dev/1Panel/agent/utils/xpack"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/docker/api/types/container"
@@ -890,9 +892,6 @@ func MergeAppEnvironment(params map[string]interface{}, envParams map[string]str
 }
 
 func appDownloadURL(rawURL, version string) (string, error) {
-	if err := requireOfficialAppStoreURL(rawURL); err != nil {
-		return "", err
-	}
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
 		return "", err
@@ -900,18 +899,20 @@ func appDownloadURL(rawURL, version string) (string, error) {
 	query := parsedURL.Query()
 	query.Set("v", version)
 	parsedURL.RawQuery = query.Encode()
-	if err := requireOfficialAppStoreURL(parsedURL.String()); err != nil {
+	return parsedURL.String(), nil
+}
+
+func currentAppDownloadURL(rawURL string) (string, error) {
+	storeVersion, err := settingRepo.GetValueByKey("AppStoreLastModified")
+	if err != nil {
 		return "", err
 	}
-	return parsedURL.String(), nil
+	return appDownloadURL(rawURL, storeVersion)
 }
 
 func downloadApp(app model.App, appDetail model.AppDetail, appInstall *model.AppInstall, logger *logrus.Logger) (err error) {
 	if app.IsLocalApp() || app.IsCustomApp() {
 		return nil
-	}
-	if app.Resource != constant.AppResourceRemote {
-		return fmt.Errorf("unsupported application resource %q", app.Resource)
 	}
 	defer func() {
 		if err != nil && appInstall != nil {
@@ -919,49 +920,55 @@ func downloadApp(app model.App, appDetail model.AppDetail, appInstall *model.App
 			appInstall.Message = err.Error()
 		}
 	}()
-
+	appResourceDir := path.Join(global.Dir.AppResourceDir, app.Resource)
+	appDownloadDir := app.GetAppResourcePath()
+	appVersionDir := path.Join(appDownloadDir, appDetail.Version)
+	fileOp := files.NewFileOp()
 	storeVersion, err := settingRepo.GetValueByKey("AppStoreLastModified")
 	if err != nil {
 		return err
 	}
-	appVersionDir := filepath.Join(app.GetAppResourcePath(), appDetail.Version)
-	fileOp := files.NewFileOp()
-	cacheVersionPath := filepath.Join(appVersionDir, ".1panel-appstore-version")
+	cacheVersionPath := path.Join(appVersionDir, ".1panel-appstore-version")
 	if !appDetail.Update && fileOp.Stat(appVersionDir) {
 		if cachedVersion, readErr := os.ReadFile(cacheVersionPath); readErr == nil && string(cachedVersion) == storeVersion {
-			return normalizeAppStorePackageCompose(app, appVersionDir)
+			return nil
 		}
 	}
-
 	downloadURL, err := appDownloadURL(appDetail.DownloadUrl, storeVersion)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(appVersionDir, constant.DirPerm); err != nil {
-		return err
+	if !fileOp.Stat(appDownloadDir) {
+		_ = fileOp.CreateDir(appDownloadDir, constant.DirPerm)
+	}
+	if !fileOp.Stat(appVersionDir) {
+		_ = fileOp.CreateDir(appVersionDir, constant.DirPerm)
 	}
 	if logger == nil {
 		global.LOG.Infof("download app [%s] from %s", app.Name, downloadURL)
 	} else {
 		logger.Printf("download app [%s] from %s", app.Name, downloadURL)
 	}
-	filePath := filepath.Join(appVersionDir, app.Key+"-"+appDetail.Version+".tar.gz")
-	defer func() {
-		if fileOp.Stat(filePath) {
-			if cleanupErr := fileOp.DeleteFile(filePath); cleanupErr != nil {
-				global.LOG.Warnf("[AppStore] remove temporary package %s failed: %v", filePath, cleanupErr)
-			}
-		}
-	}()
+
+	filePath := path.Join(appVersionDir, app.Key+"-"+appDetail.Version+".tar.gz")
+
 	if err = files.DownloadFileWithProxy(downloadURL, filePath); err != nil {
-		return err
+		if logger == nil {
+			global.LOG.Errorf("download app [%s] error %v", app.Name, err)
+		} else {
+			logger.Printf("download app [%s] error %v", app.Name, err)
+		}
+		return
 	}
-	if err = fileOp.Decompress(context.Background(), filePath, global.Dir.AppResourceDir, files.SdkTarGz, ""); err != nil {
-		return err
+	if err = fileOp.Decompress(context.Background(), filePath, appResourceDir, files.SdkTarGz, ""); err != nil {
+		if logger == nil {
+			global.LOG.Errorf("decompress app[%s] error %v", app.Name, err)
+		} else {
+			logger.Printf("decompress app[%s] error %v", app.Name, err)
+		}
+		return
 	}
-	if err = normalizeAppStorePackageCompose(app, appVersionDir); err != nil {
-		return err
-	}
+	_ = fileOp.DeleteFile(filePath)
 	if err = os.WriteFile(cacheVersionPath, []byte(storeVersion), constant.FilePerm); err != nil {
 		return err
 	}
@@ -972,26 +979,7 @@ func downloadApp(app model.App, appDetail model.AppDetail, appInstall *model.App
 	if !marked {
 		return buserr.WithDetail("ErrGetCompose", "application resources changed; retry the operation", nil)
 	}
-	return nil
-}
-
-func normalizeAppStorePackageCompose(app model.App, versionDir string) error {
-	composePath := filepath.Join(versionDir, "docker-compose.yml")
-	content, err := os.ReadFile(composePath)
-	if err != nil {
-		return err
-	}
-	if err := validateAppDetailCompose(content); err != nil {
-		return err
-	}
-	normalized, err := normalizeAppStoreComposeImages(app, content)
-	if err != nil {
-		return err
-	}
-	if string(normalized) == string(content) {
-		return nil
-	}
-	return os.WriteFile(composePath, normalized, constant.FilePerm)
+	return
 }
 
 func copyData(task *task.Task, app model.App, appDetail model.AppDetail, appInstall *model.AppInstall, req request.AppInstallCreate) (err error) {
@@ -1003,6 +991,9 @@ func copyData(task *task.Task, app model.App, appDetail model.AppDetail, appInst
 		if err != nil {
 			return
 		}
+		go func() {
+			RequestDownloadCallBack(appDetail.DownloadCallBackUrl)
+		}()
 	}
 	appKey := app.Key
 	installAppDir := path.Join(global.Dir.AppInstallDir, app.Key)
@@ -1257,6 +1248,79 @@ func rebuildApp(appInstall model.AppInstall, taskID string, onFailure func(error
 	return nil
 }
 
+func getAppDetails(details []model.AppDetail, versions []dto.AppConfigVersion) map[string]model.AppDetail {
+	appDetails := make(map[string]model.AppDetail, len(details))
+	for _, old := range details {
+		old.Status = constant.AppTakeDown
+		appDetails[old.Version] = old
+	}
+	for _, v := range versions {
+		version := v.Name
+		detail, ok := appDetails[version]
+		if ok {
+			detail.Status = constant.AppNormal
+			appDetails[version] = detail
+		} else {
+			appDetails[version] = model.AppDetail{
+				Version: version,
+				Status:  constant.AppNormal,
+			}
+		}
+	}
+	return appDetails
+}
+
+func getApps(oldApps []model.App, items []dto.AppDefine, systemVersion string, task *task.Task) map[string]model.App {
+	apps := make(map[string]model.App, len(oldApps))
+	for _, old := range oldApps {
+		old.Status = constant.AppTakeDown
+		apps[old.Key] = old
+	}
+	for _, item := range items {
+		config := item.AppProperty
+		if config.Version > 0 && common.CompareVersion(strconv.FormatFloat(config.Version, 'f', -1, 64), systemVersion) {
+			task.Log(i18n.GetWithName("AppVersionNotMatch", item.Name))
+			continue
+		}
+		if config.Deprecated > 0 && common.CompareAppVersion(systemVersion, strconv.FormatFloat(config.Deprecated, 'f', -1, 64)) {
+			continue
+		}
+
+		key := config.Key
+		app, ok := apps[key]
+		if !ok {
+			app = model.App{}
+		}
+		app.RequiredPanelVersion = config.Version
+		app.Resource = constant.AppResourceRemote
+		app.Name = item.Name
+		app.Limit = config.Limit
+		app.Key = key
+		app.ShortDescZh = config.ShortDescZh
+		app.ShortDescEn = config.ShortDescEn
+		description, _ := json.Marshal(config.Description)
+		app.Description = string(description)
+		app.Website = config.Website
+		app.Document = config.Document
+		app.Github = config.Github
+		app.Type = config.Type
+		app.CrossVersionUpdate = config.CrossVersionUpdate
+		app.Status = constant.AppNormal
+		app.LastModified = item.LastModified
+		app.ReadMe = item.ReadMe
+		app.MemoryRequired = config.MemoryRequired
+		app.Architectures = strings.Join(config.Architectures, ",")
+		app.BatchInstallSupport = config.BatchInstallSupport
+		if appicon.IsRemoteURL(item.Icon) {
+			app.Icon = item.Icon
+		} else if item.Icon != "" {
+			global.LOG.Warnf("[AppStore] invalid icon URL for app %s, keeping existing icon", key)
+		}
+		apps[key] = app
+	}
+	return apps
+}
+
 func handleLocalAppDetail(versionDir string, appDetail *model.AppDetail) error {
 	fileOp := files.NewFileOp()
 	dockerComposePath := path.Join(versionDir, "docker-compose.yml")
@@ -1502,11 +1566,6 @@ func handleInstalledWithContext(ctx context.Context, appInstallList []model.AppI
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		icon := ""
-		if installed.App.IsLocalApp() || installed.App.IsCustomApp() ||
-			(installed.App.Resource == constant.AppResourceRemote && isOfficialAppStoreURL(installed.App.Icon)) {
-			icon = appicon.RemoteURL(installed.App.Icon)
-		}
 		if sync && appInstallOperationPending(installed.Status) {
 			if err := syncAppInstallStatus(&installed, false); err != nil {
 				return nil, err
@@ -1535,7 +1594,7 @@ func handleInstalledWithContext(ctx context.Context, appInstallList []model.AppI
 			HttpPort:    installed.HttpPort,
 			HttpsPort:   installed.HttpsPort,
 			AppName:     installed.App.Name,
-			Icon:        icon,
+			Icon:        appicon.RemoteURL(installed.App.Icon),
 			AppKey:      installed.App.Key,
 			AppType:     installed.App.Type,
 			Path:        installed.GetPath(),
@@ -1969,6 +2028,13 @@ func ignoreUpdate(installed model.AppInstall) bool {
 	return false
 }
 
+func RequestDownloadCallBack(downloadCallBackUrl string) {
+	if downloadCallBackUrl == "" {
+		return
+	}
+	_, _, _ = req_helper.HandleRequest(downloadCallBackUrl, http.MethodGet, constant.TimeOut5s)
+}
+
 func getAppTags(appID uint, lang string) ([]response.TagDTO, error) {
 	appTags, err := appTagRepo.GetByAppId(appID)
 	if err != nil {
@@ -2153,6 +2219,72 @@ func handleSSLConfig(appInstall *model.AppInstall, hasDefaultWebsite bool, sslRe
 	return nil
 }
 
+func SyncTags(remoteProperties dto.ExtraProperties) (err error) {
+	tx, ctx := getTxAndContext()
+	defer func() {
+		if err != nil {
+			tx.Rollback()
+		}
+	}()
+	localTags, err := tagRepo.All()
+	if err != nil {
+		return err
+	}
+	localTagsMap := make(map[string]*model.Tag)
+	for i := range localTags {
+		localTagsMap[localTags[i].Key] = &localTags[i]
+	}
+	remoteTagsMap := make(map[string]*dto.Tag)
+	for i := range remoteProperties.Tags {
+		remoteTagsMap[remoteProperties.Tags[i].Key] = &remoteProperties.Tags[i]
+	}
+
+	for key, localTag := range localTagsMap {
+		if _, exists := remoteTagsMap[key]; !exists {
+			if err = tagRepo.DeleteByID(ctx, localTag.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, remoteTag := range remoteProperties.Tags {
+		translations, _ := json.Marshal(remoteTag.Locales)
+
+		if existTag, exists := localTagsMap[remoteTag.Key]; exists {
+			if needsUpdate(existTag, remoteTag, string(translations)) {
+				existTag.Name = remoteTag.Name
+				existTag.Sort = remoteTag.Sort
+				existTag.Translations = string(translations)
+
+				if err = tagRepo.Save(ctx, existTag); err != nil {
+					return err
+				}
+			}
+		} else {
+			newTag := &model.Tag{
+				Key:          remoteTag.Key,
+				Name:         remoteTag.Name,
+				Sort:         remoteTag.Sort,
+				Translations: string(translations),
+			}
+			if err = tagRepo.Create(ctx, newTag); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err = tx.Commit().Error; err != nil {
+		return err
+	}
+	return nil
+}
+
+func needsUpdate(localTag *model.Tag, remoteTag dto.Tag, translations string) bool {
+	return localTag.Name != remoteTag.Name ||
+		localTag.Sort != remoteTag.Sort ||
+		localTag.Translations != translations
+}
+
 func hasLinkDB(installID uint) bool {
 	return hasLinkDBFromKeys(getAppInstallResourceKeys(installID))
 }
@@ -2222,7 +2354,7 @@ func removeComposeServiceImages(composeMap map[string]interface{}) {
 	}
 }
 
-func getAppVersions(app model.App, details []model.AppDetail) []string {
+func getAppVersions(key string, details []model.AppDetail) []string {
 	var (
 		versionsRaw []string
 		versions    []string
@@ -2230,15 +2362,12 @@ func getAppVersions(app model.App, details []model.AppDetail) []string {
 	hasLatest := false
 	latestVersion := ""
 	for _, detail := range details {
-		if app.Resource == constant.AppResourceRemote && detail.Status != constant.AppNormal {
-			continue
-		}
-		if app.Key != "mssql" && strings.Contains(detail.Version, "latest") {
+		if key != "mssql" && strings.Contains(detail.Version, "latest") {
 			hasLatest = true
 			latestVersion = detail.Version
 			continue
 		}
-		if app.Key == "openresty" && !common.CompareAppVersion(detail.Version, "1.27") {
+		if key == "openresty" && !common.CompareAppVersion(detail.Version, "1.27") {
 			continue
 		}
 		versionsRaw = append(versionsRaw, detail.Version)

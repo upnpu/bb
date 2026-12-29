@@ -4,17 +4,33 @@ import (
 	"github.com/1Panel-dev/1Panel/agent/app/dto"
 	"github.com/1Panel-dev/1Panel/agent/app/dto/request"
 	"github.com/1Panel-dev/1Panel/agent/app/service"
+	"github.com/1Panel-dev/1Panel/agent/constant"
 	"github.com/1Panel-dev/1Panel/agent/global"
 	"github.com/1Panel-dev/1Panel/agent/utils/common"
 )
 
 func Init() {
+	go syncApp()
 	go syncInstalledApp()
 	go syncRuntime()
 	go syncSSL()
 	go syncTask()
 	go initAcmeAccount()
 	go checkDockerCompose()
+}
+
+func syncApp() {
+	if global.CONF.Base.IsOffline {
+		return
+	}
+	setting, err := service.NewISettingService().GetSettingInfo()
+	if err == nil && setting.AppStoreSyncStatus == constant.StatusSyncing {
+		_ = service.NewISettingService().Update("AppStoreSyncStatus", constant.StatusSyncSuccess)
+	}
+	if err := service.NewIAppService().SyncAppListFromRemote(""); err != nil {
+		global.LOG.Errorf("App Store synchronization failed")
+		return
+	}
 }
 
 func syncInstalledApp() {
@@ -38,9 +54,6 @@ func syncSSL() {
 func syncTask() {
 	if err := service.NewITaskService().SyncForRestart(); err != nil {
 		global.LOG.Errorf("sync task status error : %s", err.Error())
-	}
-	if err := service.SyncRemoteAppStoreIfEmpty(); err != nil {
-		global.LOG.Errorf("sync remote App Store catalog on startup failed: %v", err)
 	}
 }
 

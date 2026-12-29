@@ -240,7 +240,7 @@ const appReq = reactive({
     type: 'php',
     page: 1,
     pageSize: 20,
-    resource: 'all',
+    resource: 'remote',
 });
 const phpSources = isIntl.value
     ? [
@@ -341,16 +341,16 @@ const changeResource = (resource: string) => {
 
 const loadRuntimeAppResource = async () => {
     if (isOffline.value) {
-        return 'all';
+        return 'custom';
     }
     if (!isXpackOrEE.value) {
-        return 'all';
+        return 'remote';
     }
     try {
         const res = await getCurrentNodeCustomAppConfig();
         return resolveRuntimeAppResource(isOffline.value, res.data?.status);
     } catch (error) {
-        return 'all';
+        return 'remote';
     }
 };
 

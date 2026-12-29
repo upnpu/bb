@@ -6,18 +6,10 @@
                 <Tags @change="changeTag" />
             </template>
             <template #leftToolBar>
-                <el-button
-                    v-if="!isOffline && !syncCustomAppstore"
-                    v-permission
-                    @click="syncRemote"
-                    type="primary"
-                    plain
-                    :disabled="syncing"
-                >
-                    {{ $t('app.syncAppList') }}
-                </el-button>
-                <el-button v-if="syncCustomAppstore" v-permission @click="sync" type="primary" plain :disabled="syncing">
-                    {{ $t('app.syncCustomApp') }}
+                <el-button v-permission @click="sync" type="primary" plain :disabled="syncing">
+                    <span>
+                        {{ customAppStoreEnabled ? $t('app.syncCustomApp') : $t('app.syncAppList') }}
+                    </span>
                 </el-button>
                 <el-button v-permission @click="syncLocal" type="primary" plain :disabled="syncing" class="ml-2">
                     {{ $t('app.syncLocalApp') }}
@@ -26,6 +18,15 @@
             <template #rightToolBar>
                 <el-checkbox class="!mr-2.5" v-model="req.showCurrentArch" @change="search(req)">
                     {{ $t('app.showCurrentArch') }}
+                </el-checkbox>
+                <el-checkbox
+                    class="!mr-2.5"
+                    v-model="req.resource"
+                    true-value="all"
+                    false-value="remote"
+                    @change="search(req)"
+                >
+                    {{ $t('app.showLocal') }}
                 </el-checkbox>
                 <TableSearch @search="searchByName()" v-model:searchName="req.name" />
             </template>
@@ -74,7 +75,7 @@ import { App } from '@/api/interface/app';
 import { toRef, onMounted, reactive, ref } from 'vue';
 import {
     searchApp,
-    syncRemoteAppStore,
+    syncApp,
     syncCutomAppStore,
     syncLocalApp,
     getCurrentNodeCustomAppConfig,
@@ -95,7 +96,7 @@ import AppCard from '@/views/app-store/apps/app/index.vue';
 import MainDiv from '@/components/main-div/index.vue';
 import { jumpToInstall } from '@/utils/app';
 import { useGlobalStore } from '@/composables/useGlobalStore';
-const { isOffline, isMobile, isMaster, isXpackOrEE, isAdmin, isProductPro } = useGlobalStore();
+const { isProductPro, isOffline, isMobile, isEnterprise, isMaster, isXpackOrEE, isAdmin } = useGlobalStore();
 
 const paginationConfig = reactive({
     currentPage: 1,
@@ -123,6 +124,7 @@ useSearchState(
 
 const apps = ref<App.AppItem[]>([]);
 const loading = ref(false);
+const canUpdate = ref(false);
 const syncing = ref(false);
 const installRef = ref();
 const installKey = ref('');
@@ -130,6 +132,7 @@ const mainHeight = ref(0);
 const detailRef = ref();
 const taskLogRef = ref();
 const syncCustomAppstore = ref(false);
+const customAppStoreEnabled = ref(false);
 const isActive = ref(false);
 const isExist = ref(false);
 const noApp = ref(false);
@@ -151,6 +154,9 @@ const search = async (req: App.AppReq) => {
         resource: req.resource,
         showCurrentArch: req.showCurrentArch,
     };
+    if (syncCustomAppstore.value && req.resource === 'remote') {
+        customReq.resource = 'custom';
+    }
     await searchApp(customReq)
         .then((res) => {
             apps.value = res.data.items;
@@ -181,22 +187,6 @@ const openTaskLog = (taskID: string) => {
     taskLogRef.value.openWithTaskID(taskID);
 };
 
-const syncRemote = async () => {
-    const taskID = newUUID();
-    syncing.value = true;
-    try {
-        const res = await syncRemoteAppStore({ taskID });
-        if (res.message !== '' && res.message !== 'success') {
-            MsgSuccess(res.message);
-        } else {
-            openTaskLog(taskID);
-        }
-        search(req);
-    } finally {
-        syncing.value = false;
-    }
-};
-
 const sync = async () => {
     syncing.value = true;
     const taskID = newUUID();
@@ -204,12 +194,18 @@ const sync = async () => {
         taskID: taskID,
     };
     try {
-        const res = await syncCutomAppStore(syncReq);
+        let res;
+        if ((isOffline.value && !isEnterprise.value) || (isProductPro.value && syncCustomAppstore.value)) {
+            res = await syncCutomAppStore(syncReq);
+        } else {
+            res = await syncApp(syncReq);
+        }
         if (res.message != '' && res.message != 'success') {
             MsgSuccess(res.message);
         } else {
             openTaskLog(taskID);
         }
+        canUpdate.value = false;
         search(req);
     } finally {
         syncing.value = false;
@@ -232,6 +228,7 @@ const syncLocal = async () => {
             await syncLocalApp(syncReq);
             openTaskLog(taskID);
         }
+        canUpdate.value = false;
         search(req);
     } finally {
         syncing.value = false;
@@ -267,7 +264,8 @@ onMounted(async () => {
     if (isProductPro.value) {
         const res = await getCurrentNodeCustomAppConfig();
         if (res && res.data) {
-            syncCustomAppstore.value = res.data.status === 'Enable';
+            customAppStoreEnabled.value = res.data.status === 'Enable';
+            syncCustomAppstore.value = customAppStoreEnabled.value;
         }
     } else {
         syncCustomAppstore.value = isOffline.value;

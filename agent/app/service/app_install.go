@@ -724,17 +724,11 @@ func (a *AppInstallService) GetUpdateVersions(req request.AppUpdateVersion) ([]d
 	if err != nil {
 		return versions, err
 	}
-	if err := requireSupportedApp(app); err != nil {
-		return versions, err
-	}
 	details, err := appDetailRepo.GetBy(appDetailRepo.WithAppId(app.ID))
 	if err != nil {
 		return versions, err
 	}
 	for _, detail := range details {
-		if app.Resource == constant.AppResourceRemote && detail.Status != constant.AppNormal {
-			continue
-		}
 		ignores, _ := appIgnoreUpgradeRepo.List(runtimeRepo.WithDetailId(detail.ID), appIgnoreUpgradeRepo.WithScope("version"))
 		if len(ignores) > 0 {
 			continue
@@ -986,14 +980,6 @@ func (a *AppInstallService) GetParams(id uint) (*response.AppConfig, error) {
 	res.WebUI = install.WebUI
 	res.Type = install.App.Type
 	rawCompose := install.DockerCompose
-	if !install.App.IsLocalApp() && !install.App.IsCustomApp() {
-		if err := validateAppDetailCompose([]byte(install.DockerCompose)); err != nil {
-			return nil, err
-		}
-		res.RawCompose = install.DockerCompose
-		res.IsEdit = true
-		return &res, nil
-	}
 	if err := ensureAppDetailCompose(install.App, &detail); err != nil {
 		var businessErr buserr.BusinessError
 		if !errors.As(err, &businessErr) || businessErr.Msg != "ErrAppVersionUnavailable" {

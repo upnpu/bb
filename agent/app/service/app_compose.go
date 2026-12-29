@@ -1,40 +1,55 @@
 package service
 
 import (
+	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/1Panel-dev/1Panel/agent/app/model"
 	"github.com/1Panel-dev/1Panel/agent/buserr"
+	"github.com/1Panel-dev/1Panel/agent/constant"
+	"github.com/1Panel-dev/1Panel/agent/global"
+	"github.com/1Panel-dev/1Panel/agent/utils/req_helper"
 	"github.com/subosito/gotenv"
 	"gopkg.in/yaml.v3"
 )
 
 func ensureAppDetailCompose(app model.App, detail *model.AppDetail) error {
 	if strings.TrimSpace(detail.DockerCompose) != "" && validateAppDetailCompose([]byte(detail.DockerCompose)) == nil {
-		content, err := normalizeAppStoreComposeImages(app, []byte(detail.DockerCompose))
-		if err != nil {
-			return buserr.WithDetail("ErrGetCompose", err.Error(), err)
-		}
-		if string(content) == detail.DockerCompose {
-			return nil
-		}
-		return cacheAppDetailCompose(detail, content)
+		return nil
 	}
 	var content []byte
 	var err error
 	if app.IsLocalApp() || app.IsCustomApp() {
 		content, err = os.ReadFile(filepath.Join(app.GetAppResourcePath(), detail.Version, "docker-compose.yml"))
 	} else {
-		if err = downloadApp(app, *detail, nil, nil); err == nil {
-			content, err = os.ReadFile(filepath.Join(app.GetAppResourcePath(), detail.Version, "docker-compose.yml"))
+		var composeURL string
+		if detail.DownloadUrl == "" {
+			composeURL = fmt.Sprintf("%s/%s/1panel/%s/%s/docker-compose.yml", global.AppRepoURL(), global.CONF.Base.Mode, app.Key, detail.Version)
+		} else {
+			var source *url.URL
+			source, err = url.Parse(detail.DownloadUrl)
+			if err == nil {
+				source.Path = path.Join(path.Dir(source.Path), "docker-compose.yml")
+				source.RawPath = ""
+				composeURL = source.String()
+			}
+		}
+		if err == nil {
+			composeURL, err = currentAppDownloadURL(composeURL)
+		}
+		if err == nil {
+			var status int
+			status, content, err = req_helper.HandleRequest(composeURL, http.MethodGet, constant.TimeOut20s)
+			if status == http.StatusNotFound {
+				return buserr.New("ErrAppVersionUnavailable")
+			}
 		}
 	}
-	if err != nil {
-		return buserr.WithDetail("ErrGetCompose", err.Error(), err)
-	}
-	content, err = normalizeAppStoreComposeImages(app, content)
 	if err != nil {
 		return buserr.WithDetail("ErrGetCompose", err.Error(), err)
 	}

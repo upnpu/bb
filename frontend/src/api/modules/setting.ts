@@ -191,6 +191,9 @@ export const searchSnapshotPage = (param: SearchWithPage) => {
 };
 
 // upgrade
+export const loadUpgradeInfo = () => {
+    return http.get<Setting.UpgradeInfo>(`/core/settings/upgrade`);
+};
 export const loadReleaseNotes = (version: string) => {
     return http.post<string>(`/core/settings/upgrade/notes`, { version: version });
 };

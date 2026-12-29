@@ -14,27 +14,56 @@
                 <el-link v-else underline="never" type="primary" @click="toEdition">
                     {{ $t('license.community') }}
                 </el-link>
-                <span class="version">
+                <el-link underline="never" class="version" type="primary" @click="getVersionLog()">
                     {{ version }}
-                </span>
+                </el-link>
+                <el-badge
+                    is-dot
+                    v-if="isAdmin && !isOffline && !isEE"
+                    class="-mt-0.5"
+                    :hidden="version === 'Waiting' || !hasNewVersion"
+                >
+                    <el-link class="ml-2" underline="never" type="primary" @click="onLoadUpgradeInfo">
+                        {{ $t('commons.button.update') }}
+                    </el-link>
+                </el-badge>
                 <el-tag v-if="version === 'Waiting'" round class="ml-2.5">{{ $t('setting.upgrading') }}</el-tag>
             </div>
         </div>
+
+        <Upgrade ref="upgradeRef" @search="search" />
+        <Releases ref="releasesRef" />
     </div>
 </template>
 
 <script setup lang="ts">
-import { getSettingBaseInfo } from '@/api/modules/setting';
+import { getSettingBaseInfo, loadUpgradeInfo } from '@/api/modules/setting';
+import Upgrade from '@/components/system-upgrade/upgrade/index.vue';
+import Releases from '@/components/system-upgrade/releases/index.vue';
+import i18n from '@/lang';
+import { MsgSuccess } from '@/utils/message';
 import { onMounted, ref } from 'vue';
 import { useGlobalStore } from '@/composables/useGlobalStore';
 
-const { isOffline, isMasterPro, isEE, isIntl } = useGlobalStore();
+const { isOffline, isMasterPro, isEE, isIntl, isAdmin, hasNewVersion } = useGlobalStore();
+const upgradeRef = ref();
+const releasesRef = ref();
 
 const version = ref<string>('');
+const loading = ref(false);
+const upgradeInfo = ref();
+const upgradeVersion = ref();
 
 const search = async () => {
     const res = await getSettingBaseInfo();
     version.value = res.data.systemVersion;
+};
+
+const getVersionLog = () => {
+    if (isOffline.value) {
+        return;
+    }
+    releasesRef.value.acceptParams();
 };
 
 const toLxware = () => {
@@ -58,6 +87,31 @@ const toEdition = () => {
     }
 };
 
+const onLoadUpgradeInfo = async () => {
+    loading.value = true;
+    await loadUpgradeInfo()
+        .then((res) => {
+            loading.value = false;
+            if (res.data.testVersion || res.data.newVersion || res.data.latestVersion) {
+                upgradeInfo.value = res.data;
+                if (upgradeInfo.value.latestVersion) {
+                    upgradeVersion.value = upgradeInfo.value.latestVersion;
+                } else if (upgradeInfo.value.testVersion) {
+                    upgradeVersion.value = upgradeInfo.value.testVersion;
+                } else if (upgradeInfo.value.newVersion) {
+                    upgradeVersion.value = upgradeInfo.value.newVersion;
+                }
+                upgradeRef.value.acceptParams({ upgradeInfo: upgradeInfo.value, upgradeVersion: upgradeVersion.value });
+            } else {
+                MsgSuccess(i18n.global.t('setting.noUpgrade'));
+                return;
+            }
+        })
+        .catch(() => {
+            loading.value = false;
+        });
+};
+
 onMounted(() => {
     search();
 });
@@ -76,6 +130,7 @@ onMounted(() => {
     color: var(--panel-color-primary-light-4);
     text-decoration: none;
     letter-spacing: 0.5px;
+    cursor: pointer;
     font-family: auto;
 }
 </style>

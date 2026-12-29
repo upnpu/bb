@@ -4,12 +4,12 @@ import { App } from '../interface/app';
 import { TimeoutEnum } from '@/enums/http-enum';
 import { resolveAppIconUrl } from '@/utils/app-icon';
 
-export const syncLocalApp = (req: App.AppStoreSync) => {
-    return http.post('apps/sync/local', req);
+export const syncApp = (req: App.AppStoreSync) => {
+    return http.post('apps/sync/remote', req);
 };
 
-export const syncRemoteAppStore = (req: App.AppStoreSync) => {
-    return http.post('apps/sync/remote', req);
+export const syncLocalApp = (req: App.AppStoreSync) => {
+    return http.post('apps/sync/local', req);
 };
 
 export const searchApp = (req: App.AppReq) => {
