@@ -110,7 +110,10 @@ func TestRemoteAppUpgradeUsesOfficialCompose(t *testing.T) {
 		AppId: app.ID, Version: "1.1", Params: "{}", Status: constant.AppNormal,
 		DockerCompose: "services:\n  app:\n    image: vendor/app:1.1\n",
 	}
-	if err := db.Create(&[]model.AppDetail{oldDetail, newDetail}).Error; err != nil {
+	if err := db.Create(&oldDetail).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&newDetail).Error; err != nil {
 		t.Fatal(err)
 	}
 	install := model.AppInstall{
