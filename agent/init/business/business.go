@@ -1,15 +1,21 @@
 package business
 
 import (
+	"fmt"
+
 	"github.com/1Panel-dev/1Panel/agent/app/dto"
 	"github.com/1Panel-dev/1Panel/agent/app/dto/request"
 	"github.com/1Panel-dev/1Panel/agent/app/service"
+	"github.com/1Panel-dev/1Panel/agent/app/task"
 	"github.com/1Panel-dev/1Panel/agent/constant"
 	"github.com/1Panel-dev/1Panel/agent/global"
 	"github.com/1Panel-dev/1Panel/agent/utils/common"
 )
 
-func Init() {
+func Init() error {
+	if err := task.ConfigureTaskScopePolicy(); err != nil {
+		return fmt.Errorf("configure task scope policy: %w", err)
+	}
 	go syncApp()
 	go syncInstalledApp()
 	go syncRuntime()
@@ -17,6 +23,7 @@ func Init() {
 	go syncTask()
 	go initAcmeAccount()
 	go checkDockerCompose()
+	return nil
 }
 
 func syncApp() {

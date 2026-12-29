@@ -138,7 +138,9 @@ func Start() {
 			_ = listener.Close()
 			panic(err)
 		}
-		business.Init()
+		if err := business.Init(); err != nil {
+			panic(err)
+		}
 		global.LOG.Infof("agent startup: listening on unix socket %s", masterSocketPath)
 		_ = server.Serve(listener)
 		return
@@ -172,7 +174,9 @@ func Start() {
 			caCertPool.AppendCertsFromPEM([]byte(rootCrt))
 			server.TLSConfig.ClientCAs = caCertPool
 		}
-		business.Init()
+		if err := business.Init(); err != nil {
+			panic(err)
+		}
 		global.LOG.Infof("listen at https://0.0.0.0:%s", global.CONF.Base.Port)
 		if err := server.ListenAndServeTLS("", ""); err != nil {
 			panic(err)
