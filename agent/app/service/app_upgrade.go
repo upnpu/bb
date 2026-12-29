@@ -91,7 +91,7 @@ func upgradeInstall(req request.AppInstallUpgrade) error {
 	if err != nil {
 		return err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
 		return err
 	}
 	if install.Status == constant.StatusUpgrading {
@@ -112,6 +112,9 @@ func upgradeInstall(req request.AppInstallUpgrade) error {
 
 	detail, err := appDetailRepo.GetFirst(repo.WithByID(req.DetailID))
 	if err != nil {
+		return err
+	}
+	if err := requireAvailableAppDetail(app, detail); err != nil {
 		return err
 	}
 	if install.Version == detail.Version {
@@ -192,6 +195,17 @@ func (u *appUpgradeContext) prepare(t *task.Task) error {
 		}
 		if err := cacheAppDetailCompose(&u.detail, composeContent); err != nil {
 			return err
+		}
+	}
+	if u.original.App.Resource == constant.AppResourceRemote && u.detail.DockerCompose != "" {
+		normalized, err := normalizeAppStoreComposeImages(u.original.App, []byte(u.detail.DockerCompose))
+		if err != nil {
+			return err
+		}
+		if string(normalized) != u.detail.DockerCompose {
+			if err := cacheAppDetailCompose(&u.detail, normalized); err != nil {
+				return err
+			}
 		}
 	}
 	if strings.TrimSpace(u.detail.DockerCompose) == "" && strings.TrimSpace(u.req.DockerCompose) == "" {

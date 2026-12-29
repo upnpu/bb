@@ -724,7 +724,7 @@ func (a *AppInstallService) GetUpdateVersions(req request.AppUpdateVersion) ([]d
 	if err != nil {
 		return versions, err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
 		return versions, err
 	}
 	details, err := appDetailRepo.GetBy(appDetailRepo.WithAppId(app.ID))
@@ -732,6 +732,9 @@ func (a *AppInstallService) GetUpdateVersions(req request.AppUpdateVersion) ([]d
 		return versions, err
 	}
 	for _, detail := range details {
+		if app.Resource == constant.AppResourceRemote && detail.Status != constant.AppNormal {
+			continue
+		}
 		ignores, _ := appIgnoreUpgradeRepo.List(runtimeRepo.WithDetailId(detail.ID), appIgnoreUpgradeRepo.WithScope("version"))
 		if len(ignores) > 0 {
 			continue

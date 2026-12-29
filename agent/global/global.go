@@ -79,3 +79,15 @@ func ResourceURL() string {
 	}
 	return "https://resource.1panel.pro/v2/resource"
 }
+
+const (
+	AppRepoHostCN   = "apps-assets.fit2cloud.com"
+	AppRepoHostIntl = "apps.1panel.pro"
+)
+
+func AppRepoURL() string {
+	if CONF.Base.IsEnterprise || CONF.Base.Edition != "intl" {
+		return "https://" + AppRepoHostCN
+	}
+	return "https://" + AppRepoHostIntl
+}

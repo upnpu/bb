@@ -209,7 +209,10 @@ func (r *RuntimeService) Create(create request.RuntimeCreate) (*model.Runtime, e
 	if err != nil {
 		return nil, err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
+		return nil, err
+	}
+	if err := requireAvailableAppDetail(app, appDetail); err != nil {
 		return nil, err
 	}
 
@@ -695,7 +698,10 @@ func (r *RuntimeService) Update(req request.RuntimeUpdate) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
+		return err
+	}
+	if err := requireAvailableAppDetail(app, appDetail); err != nil {
 		return err
 	}
 	fileOp := files.NewFileOp()

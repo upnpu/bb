@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -32,11 +31,18 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var errRemoteAppSourceDisabled = errors.New("remote app catalog and downloads are disabled; only local or custom app sources are enabled")
+func requireSupportedApp(app model.App) error {
+	switch app.Resource {
+	case constant.AppResourceRemote, constant.AppResourceLocal, constant.AppResourceCustom:
+		return nil
+	default:
+		return fmt.Errorf("unsupported application resource %q", app.Resource)
+	}
+}
 
-func requireLocalOrCustomApp(app model.App) error {
-	if !app.IsLocalApp() && !app.IsCustomApp() {
-		return errRemoteAppSourceDisabled
+func requireAvailableAppDetail(app model.App, detail model.AppDetail) error {
+	if app.Resource == constant.AppResourceRemote && detail.Status != constant.AppNormal {
+		return buserr.New("ErrAppVersionUnavailable")
 	}
 	return nil
 }
@@ -69,12 +75,14 @@ func NewIAppService() IAppService {
 }
 
 func (a AppService) PageApp(ctx *gin.Context, req request.AppSearch) (*response.AppRes, error) {
-	if req.Resource != "" && req.Resource != "all" && req.Resource != constant.AppResourceLocal && req.Resource != constant.AppResourceCustom {
-		return nil, errRemoteAppSourceDisabled
+	if req.Resource != "" && req.Resource != "all" && req.Resource != constant.AppResourceRemote && req.Resource != constant.AppResourceLocal && req.Resource != constant.AppResourceCustom {
+		return nil, fmt.Errorf("unsupported application resource %q", req.Resource)
 	}
 	var opts []repo.DBOption
 	opts = append(opts, appRepo.OrderByRecommend())
-	opts = append(opts, appRepo.WithLocalAndCustom())
+	if req.Resource == "" || req.Resource == "all" {
+		opts = append(opts, appRepo.WithSupportedResources())
+	}
 	if req.Name != "" {
 		opts = append(opts, appRepo.WithByLikeName(strings.TrimSpace(req.Name)))
 	}
@@ -136,11 +144,15 @@ func (a AppService) PageApp(ctx *gin.Context, req request.AppSearch) (*response.
 				continue
 			}
 		}
+		icon := appicon.RemoteURL(ap.Icon)
+		if ap.Resource == constant.AppResourceRemote && !isOfficialAppStoreURL(ap.Icon) {
+			icon = ""
+		}
 		appDTO := &response.AppItem{
 			ID:                  ap.ID,
 			Name:                ap.Name,
 			Key:                 ap.Key,
-			Icon:                appicon.RemoteURL(ap.Icon),
+			Icon:                icon,
 			Limit:               ap.Limit,
 			Recommend:           ap.Recommend,
 			Description:         ap.GetDescription(ctx),
@@ -178,7 +190,7 @@ func (a AppService) PageApp(ctx *gin.Context, req request.AppSearch) (*response.
 }
 
 func (a AppService) GetAppTags(ctx *gin.Context) ([]response.TagDTO, error) {
-	apps, err := appRepo.GetBy(appRepo.WithLocalAndCustom())
+	apps, err := appRepo.GetBy(appRepo.WithSupportedResources())
 	if err != nil {
 		return nil, err
 	}
@@ -225,8 +237,11 @@ func (a AppService) GetApp(ctx *gin.Context, key string) (*response.AppDTO, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
 		return nil, err
+	}
+	if app.Resource == constant.AppResourceRemote && !isOfficialAppStoreURL(app.Icon) {
+		app.Icon = ""
 	}
 	appDTO.App = app
 	appDTO.App.Description = app.GetDescription(ctx)
@@ -234,7 +249,7 @@ func (a AppService) GetApp(ctx *gin.Context, key string) (*response.AppDTO, erro
 	if err != nil {
 		return nil, err
 	}
-	appDTO.Versions = getAppVersions(key, details)
+	appDTO.Versions = getAppVersions(app, details)
 	tags, err := getAppTags(app.ID, strings.ToLower(common.GetLang(ctx)))
 	if err != nil {
 		return nil, err
@@ -249,11 +264,14 @@ func (a AppService) GetAppDetailByKey(appKey, version string) (response.AppDetai
 	if err != nil {
 		return appDetailDTO, err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
 		return appDetailDTO, err
 	}
 	appDetail, err := appDetailRepo.GetFirst(appDetailRepo.WithAppId(app.ID), appDetailRepo.WithVersion(version))
 	if err != nil {
+		return appDetailDTO, err
+	}
+	if err := requireAvailableAppDetail(app, appDetail); err != nil {
 		return appDetailDTO, err
 	}
 	appDetailDTO.ID = appDetail.ID
@@ -274,7 +292,10 @@ func (a AppService) GetAppDetail(appID uint, version, appType string) (response.
 	if err != nil {
 		return appDetailDTO, err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
+		return appDetailDTO, err
+	}
+	if err := requireAvailableAppDetail(app, detail); err != nil {
 		return appDetailDTO, err
 	}
 	appDetailDTO.AppDetail = detail
@@ -344,6 +365,7 @@ func (a AppService) GetAppDetail(appID uint, version, appType string) (response.
 	if err := ensureAppDetailCompose(app, &detail); err != nil {
 		return appDetailDTO, err
 	}
+	appDetailDTO.AppDetail = detail
 	appDetailDTO.DockerCompose = detail.DockerCompose
 
 	appDetailDTO.HostMode = isHostModel(appDetailDTO.DockerCompose)
@@ -365,7 +387,10 @@ func (a AppService) GetAppDetailByID(id uint) (*response.AppDetailDTO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := requireLocalOrCustomApp(app); err != nil {
+	if err := requireSupportedApp(app); err != nil {
+		return nil, err
+	}
+	if err := requireAvailableAppDetail(app, appDetail); err != nil {
 		return nil, err
 	}
 	if err := ensureAppDetailCompose(app, &appDetail); err != nil {
@@ -404,7 +429,10 @@ func (a AppService) InstallWithHooks(req request.AppInstallCreate, executeScript
 	if err != nil {
 		return
 	}
-	if err = requireLocalOrCustomApp(app); err != nil {
+	if err = requireSupportedApp(app); err != nil {
+		return
+	}
+	if err = requireAvailableAppDetail(app, appDetail); err != nil {
 		return
 	}
 	if err = docker.CreateDefaultDockerNetwork(); err != nil {
@@ -870,11 +898,11 @@ func (a AppService) SyncAppListFromLocal(TaskID string) {
 }
 
 func (a AppService) GetAppUpdate() (*response.AppUpdateRes, error) {
-	return nil, errRemoteAppSourceDisabled
+	return getAppStoreUpdate()
 }
 
 func (a AppService) SyncAppListFromRemote(taskID string) (err error) {
-	return errRemoteAppSourceDisabled
+	return a.syncAppStore(taskID)
 }
 
 func (a AppService) GetAppIcon(key string) ([]byte, string, string, error) {
@@ -884,8 +912,12 @@ func (a AppService) GetAppIcon(key string) ([]byte, string, string, error) {
 	}
 
 	if appicon.IsRemoteURL(app.Icon) {
-		if !app.IsCustomApp() {
-			return nil, "", "", errRemoteAppSourceDisabled
+		if app.Resource == constant.AppResourceRemote {
+			if !isOfficialAppStoreURL(app.Icon) {
+				return nil, "", "", fmt.Errorf("remote application icon URL is not from the official 1Panel App Store")
+			}
+		} else if !app.IsCustomApp() {
+			return nil, "", "", fmt.Errorf("remote application icons are only allowed for custom apps or the official App Store")
 		}
 		return nil, app.Icon, "", nil
 	}

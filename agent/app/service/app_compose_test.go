@@ -46,7 +46,7 @@ func TestComposeOnDemandLocalAndCustomUseTheirDirectories(t *testing.T) {
 	}
 }
 
-func TestRemoteComposeFetchIsDisabled(t *testing.T) {
+func TestRemoteComposeRejectsNonOfficialPackageSource(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -62,7 +62,7 @@ func TestRemoteComposeFetchIsDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls.Load() != 0 || stored.DockerCompose != "" {
-		t.Fatalf("disabled remote source was contacted or cached: calls=%d detail=%+v", calls.Load(), stored)
+		t.Fatalf("non-official remote source was contacted or cached: calls=%d detail=%+v", calls.Load(), stored)
 	}
 }
 
@@ -101,7 +101,7 @@ func TestComposeCachePropagatesWriteFailure(t *testing.T) {
 	}
 }
 
-func TestRuntimeDetailRejectsRemoteSourceWithoutRequest(t *testing.T) {
+func TestRuntimeDetailRejectsNonOfficialPackageSource(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -116,7 +116,7 @@ func TestRuntimeDetailRejectsRemoteSourceWithoutRequest(t *testing.T) {
 	appCacheTestWrite(t, filepath.Join(app.GetAppResourcePath(), detail.Version, "docker-compose.yml"), "services:\n  stale:\n    image: stale:old\n")
 	res, err := (AppService{}).GetAppDetail(app.ID, detail.Version, "runtime")
 	if err == nil || calls.Load() != 0 {
-		t.Fatalf("remote runtime detail was not rejected before network access: %+v, %v, calls=%d", res, err, calls.Load())
+		t.Fatalf("non-official remote runtime source was contacted: %+v, %v, calls=%d", res, err, calls.Load())
 	}
 	var stored model.AppDetail
 	if err := db.First(&stored, detail.ID).Error; err != nil || stored.DockerCompose != "" {

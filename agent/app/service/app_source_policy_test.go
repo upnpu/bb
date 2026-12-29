@@ -3,47 +3,38 @@ package service
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/1Panel-dev/1Panel/agent/app/dto"
 	"github.com/1Panel-dev/1Panel/agent/app/dto/request"
 	"github.com/1Panel-dev/1Panel/agent/app/model"
 	"github.com/1Panel-dev/1Panel/agent/constant"
+	"github.com/1Panel-dev/1Panel/agent/global"
 	"github.com/gin-gonic/gin"
+	"gopkg.in/yaml.v3"
 )
 
-func TestRemoteAppSourceIsDisabled(t *testing.T) {
+func TestOfficialRemoteAppCatalogIsAvailable(t *testing.T) {
 	db := iconSyncDB(t)
 	apps := []model.App{
-		{Key: "remote-demo", Name: "Remote Demo", Type: "website", Resource: constant.AppResourceRemote},
+		{Key: "remote-demo", Name: "Remote Demo", Type: "website", Resource: constant.AppResourceRemote, Status: constant.AppNormal},
 		{Key: "local-demo", Name: "Local Demo", Type: "website", Resource: constant.AppResourceLocal},
 		{Key: "custom-demo", Name: "Custom Demo", Type: "website", Resource: constant.AppResourceCustom},
 	}
 	if err := db.Create(&apps).Error; err != nil {
 		t.Fatal(err)
 	}
-	detail := model.AppDetail{AppId: apps[0].ID, Version: "1.0", Params: "{}"}
+	detail := model.AppDetail{
+		AppId: apps[0].ID, Version: "1.0", Params: "{}", Status: constant.AppNormal,
+		DockerCompose: "services:\n  app:\n    image: vendor/app:1.0\n",
+	}
 	if err := db.Create(&detail).Error; err != nil {
 		t.Fatal(err)
 	}
-
-	service := AppService{}
-	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ctx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
-	page, err := service.PageApp(ctx, request.AppSearch{PageInfo: dto.PageInfo{Page: 1, PageSize: 10}})
-	if err != nil {
+	removedDetail := model.AppDetail{AppId: apps[0].ID, Version: "0.9", Params: "{}", Status: constant.AppTakeDown}
+	if err := db.Create(&removedDetail).Error; err != nil {
 		t.Fatal(err)
 	}
-	if page.Total != 2 || len(page.Items) != 2 {
-		t.Fatalf("app catalog exposed remote apps: total=%d items=%+v", page.Total, page.Items)
-	}
-	for _, item := range page.Items {
-		if item.Key == "remote-demo" {
-			t.Fatal("remote app is visible in the catalog")
-		}
-	}
-
 	tags := []model.Tag{{Key: "remote-only"}, {Key: "local-visible"}}
 	if err := db.Create(&tags).Error; err != nil {
 		t.Fatal(err)
@@ -54,48 +45,77 @@ func TestRemoteAppSourceIsDisabled(t *testing.T) {
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	appTags, err := service.GetAppTags(ctx)
-	if err != nil || len(appTags) != 1 || appTags[0].Key != "local-visible" {
-		t.Fatalf("remote app tags were exposed: %+v, %v", appTags, err)
-	}
 
-	if _, err := service.PageApp(ctx, request.AppSearch{Resource: constant.AppResourceRemote}); err == nil {
-		t.Fatal("explicit remote catalog query was accepted")
+	service := AppService{}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	page, err := service.PageApp(ctx, request.AppSearch{PageInfo: dto.PageInfo{Page: 1, PageSize: 10}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := service.GetApp(ctx, "remote-demo"); err == nil {
-		t.Fatal("remote app details were exposed")
+	if page.Total != 3 || len(page.Items) != 3 {
+		t.Fatalf("remote catalog app missing: total=%d items=%+v", page.Total, page.Items)
 	}
-	if _, err := service.GetAppDetail(apps[0].ID, detail.Version, ""); err == nil {
-		t.Fatal("remote app detail was exposed")
+	remotePage, err := service.PageApp(ctx, request.AppSearch{Resource: constant.AppResourceRemote, PageInfo: dto.PageInfo{Page: 1, PageSize: 10}})
+	if err != nil || len(remotePage.Items) != 1 || remotePage.Items[0].Key != "remote-demo" {
+		t.Fatalf("explicit remote catalog query failed: %+v, %v", remotePage, err)
 	}
-	if _, err := service.GetAppDetailByID(detail.ID); err == nil {
-		t.Fatal("remote app detail ID was exposed")
+	appTags, err := service.GetAppTags(ctx)
+	if err != nil || len(appTags) != 2 {
+		t.Fatalf("remote app tags were not exposed: %+v, %v", appTags, err)
 	}
-	if _, err := service.Install(request.AppInstallCreate{AppDetailId: detail.ID, Name: "remote-demo"}, false); err == nil {
-		t.Fatal("remote app installation was accepted")
+	appInfo, err := service.GetApp(ctx, "remote-demo")
+	if err != nil {
+		t.Fatalf("remote app details were not exposed: %v", err)
 	}
-	if _, err := service.GetAppUpdate(); err == nil {
-		t.Fatal("remote app store update check was accepted")
+	if len(appInfo.Versions) != 1 || appInfo.Versions[0] != detail.Version {
+		t.Fatalf("unavailable App Store versions were exposed: %+v", appInfo.Versions)
 	}
-	if err := service.SyncAppListFromRemote(""); err == nil {
-		t.Fatal("remote app store synchronization was accepted")
+	appDetail, err := service.GetAppDetail(apps[0].ID, detail.Version, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := appDetail.DockerCompose; !containsComposeImage(got, "docker.io/vendor/app:1.0") {
+		t.Fatalf("App Store image source was not normalized: %s", got)
+	}
+	if !containsComposeImage(appDetail.AppDetail.DockerCompose, "docker.io/vendor/app:1.0") {
+		t.Fatalf("embedded App Store detail was not normalized: %s", appDetail.AppDetail.DockerCompose)
+	}
+	if _, err := service.GetAppDetailByID(detail.ID); err != nil {
+		t.Fatalf("remote app detail ID was not available: %v", err)
+	}
+	if _, err := service.GetAppDetailByID(removedDetail.ID); err == nil {
+		t.Fatal("taken-down App Store detail was still available")
+	}
+	if got, err := service.GetAppDetailByKey(apps[0].Key, detail.Version); err != nil || got.ID != detail.ID {
+		t.Fatalf("remote app detail lookup failed: %+v, %v", got, err)
+	}
+	update, err := service.GetAppUpdate()
+	if err != nil || !update.CanUpdate {
+		t.Fatalf("initial remote App Store update check failed: %+v, %v", update, err)
 	}
 }
 
-func TestRemoteAppUpgradeIsDisabledAndInstalledComposeRemainsAvailable(t *testing.T) {
+func TestRemoteAppUpgradeUsesOfficialCompose(t *testing.T) {
 	db := iconSyncDB(t)
 	app := model.App{Key: "remote-installed", Name: "Remote Installed", Type: "website", Resource: constant.AppResourceRemote}
 	if err := db.Create(&app).Error; err != nil {
 		t.Fatal(err)
 	}
-	detail := model.AppDetail{AppId: app.ID, Version: "1.0", Params: "{}"}
-	if err := db.Create(&detail).Error; err != nil {
+	oldDetail := model.AppDetail{
+		AppId: app.ID, Version: "1.0", Params: "{}", Status: constant.AppNormal,
+		DockerCompose: "services:\n  app:\n    image: vendor/app:1.0\n",
+	}
+	newDetail := model.AppDetail{
+		AppId: app.ID, Version: "1.1", Params: "{}", Status: constant.AppNormal,
+		DockerCompose: "services:\n  app:\n    image: vendor/app:1.1\n",
+	}
+	if err := db.Create(&[]model.AppDetail{oldDetail, newDetail}).Error; err != nil {
 		t.Fatal(err)
 	}
-	const compose = "services:\n  app:\n    image: vendor/app:1.0\n"
 	install := model.AppInstall{
-		Name: "remote-installed", AppId: app.ID, AppDetailId: detail.ID, Version: detail.Version,
-		Env: "{}", DockerCompose: compose, Status: constant.StatusRunning,
+		Name: "remote-installed", AppId: app.ID, AppDetailId: oldDetail.ID, Version: oldDetail.Version,
+		Env: "{}", DockerCompose: oldDetail.DockerCompose, Status: constant.StatusRunning,
 		ContainerName: "remote-installed", ServiceName: "app",
 	}
 	if err := db.Create(&install).Error; err != nil {
@@ -103,30 +123,57 @@ func TestRemoteAppUpgradeIsDisabledAndInstalledComposeRemainsAvailable(t *testin
 	}
 
 	service := NewIAppInstalledService()
-	if _, err := service.GetUpdateVersions(request.AppUpdateVersion{AppInstallID: install.ID}); err == nil {
-		t.Fatal("remote app update versions were exposed")
+	versions, err := service.GetUpdateVersions(request.AppUpdateVersion{AppInstallID: install.ID})
+	if err != nil || len(versions) != 1 || versions[0].Version != "1.1" {
+		t.Fatalf("remote update versions were not available: %+v, %v", versions, err)
 	}
-	if err := upgradeInstall(request.AppInstallUpgrade{InstallID: install.ID, DetailID: detail.ID}); err == nil {
-		t.Fatal("remote app upgrade was accepted")
+	if !containsComposeImage(versions[0].DockerCompose, "docker.io/vendor/app:1.1") {
+		t.Fatalf("upgrade Compose did not use the normalized source: %s", versions[0].DockerCompose)
 	}
 	config, err := service.GetParams(install.ID)
-	if err != nil || config.RawCompose != compose || !config.IsEdit {
+	if err != nil || config.RawCompose != install.DockerCompose || !config.IsEdit {
 		t.Fatalf("installed app config was not served from its saved Compose: %+v, %v", config, err)
 	}
 }
 
-func TestRemoteAppIconDoesNotRedirectToExternalSource(t *testing.T) {
+func TestRemoteAppIconOnlyUsesOfficialAppStoreHost(t *testing.T) {
 	db := iconSyncDB(t)
-	app := model.App{Key: "remote-icon", Resource: constant.AppResourceRemote, Icon: "https://apps-assets.example/icon.png"}
+	iconURL := "https://" + global.AppRepoHostCN + "/icons/icon.png"
+	app := model.App{Key: "remote-icon", Resource: constant.AppResourceRemote, Icon: iconURL}
 	if err := db.Create(&app).Error; err != nil {
 		t.Fatal(err)
 	}
 	_, source, _, err := (AppService{}).GetAppIcon(app.Key)
-	if err == nil || source != "" || !strings.Contains(err.Error(), "remote app catalog and downloads are disabled") {
-		t.Fatalf("remote icon was not rejected: source=%q err=%v", source, err)
+	if err != nil || source != iconURL {
+		t.Fatalf("official remote icon was not served: source=%q err=%v", source, err)
 	}
 	installed, err := handleInstalled([]model.AppInstall{{App: app, Status: constant.StatusRunning}}, false, false, false)
-	if err != nil || len(installed) != 1 || installed[0].Icon != "" {
-		t.Fatalf("installed remote app exposed an external icon: %+v, %v", installed, err)
+	if err != nil || len(installed) != 1 || installed[0].Icon != iconURL {
+		t.Fatalf("installed remote app did not expose its official icon: %+v, %v", installed, err)
 	}
+
+	app.Icon = "https://apps-assets.example/icon.png"
+	if err := db.Model(&app).UpdateColumn("icon", app.Icon).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, source, _, err := (AppService{}).GetAppIcon(app.Key); err == nil || source != "" {
+		t.Fatalf("untrusted remote icon was accepted: source=%q err=%v", source, err)
+	}
+}
+
+func containsComposeImage(compose, image string) bool {
+	var decoded struct {
+		Services map[string]struct {
+			Image string `yaml:"image"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(compose), &decoded); err != nil {
+		return false
+	}
+	for _, service := range decoded.Services {
+		if service.Image == image {
+			return true
+		}
+	}
+	return false
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -888,15 +889,109 @@ func MergeAppEnvironment(params map[string]interface{}, envParams map[string]str
 	}
 }
 
-func downloadApp(app model.App, _ model.AppDetail, appInstall *model.AppInstall, _ *logrus.Logger) error {
+func appDownloadURL(rawURL, version string) (string, error) {
+	if err := requireOfficialAppStoreURL(rawURL); err != nil {
+		return "", err
+	}
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	query := parsedURL.Query()
+	query.Set("v", version)
+	parsedURL.RawQuery = query.Encode()
+	if err := requireOfficialAppStoreURL(parsedURL.String()); err != nil {
+		return "", err
+	}
+	return parsedURL.String(), nil
+}
+
+func downloadApp(app model.App, appDetail model.AppDetail, appInstall *model.AppInstall, logger *logrus.Logger) (err error) {
 	if app.IsLocalApp() || app.IsCustomApp() {
 		return nil
 	}
-	if appInstall != nil {
-		appInstall.Status = constant.StatusDownloadErr
-		appInstall.Message = errRemoteAppSourceDisabled.Error()
+	if app.Resource != constant.AppResourceRemote {
+		return fmt.Errorf("unsupported application resource %q", app.Resource)
 	}
-	return errRemoteAppSourceDisabled
+	defer func() {
+		if err != nil && appInstall != nil {
+			appInstall.Status = constant.StatusDownloadErr
+			appInstall.Message = err.Error()
+		}
+	}()
+
+	storeVersion, err := settingRepo.GetValueByKey("AppStoreLastModified")
+	if err != nil {
+		return err
+	}
+	appVersionDir := filepath.Join(app.GetAppResourcePath(), appDetail.Version)
+	fileOp := files.NewFileOp()
+	cacheVersionPath := filepath.Join(appVersionDir, ".1panel-appstore-version")
+	if !appDetail.Update && fileOp.Stat(appVersionDir) {
+		if cachedVersion, readErr := os.ReadFile(cacheVersionPath); readErr == nil && string(cachedVersion) == storeVersion {
+			return normalizeAppStorePackageCompose(app, appVersionDir)
+		}
+	}
+
+	downloadURL, err := appDownloadURL(appDetail.DownloadUrl, storeVersion)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(appVersionDir, constant.DirPerm); err != nil {
+		return err
+	}
+	if logger == nil {
+		global.LOG.Infof("download app [%s] from %s", app.Name, downloadURL)
+	} else {
+		logger.Printf("download app [%s] from %s", app.Name, downloadURL)
+	}
+	filePath := filepath.Join(appVersionDir, app.Key+"-"+appDetail.Version+".tar.gz")
+	defer func() {
+		if fileOp.Stat(filePath) {
+			if cleanupErr := fileOp.DeleteFile(filePath); cleanupErr != nil {
+				global.LOG.Warnf("[AppStore] remove temporary package %s failed: %v", filePath, cleanupErr)
+			}
+		}
+	}()
+	if err = files.DownloadFileWithProxy(downloadURL, filePath); err != nil {
+		return err
+	}
+	if err = fileOp.Decompress(context.Background(), filePath, global.Dir.AppResourceDir, files.SdkTarGz, ""); err != nil {
+		return err
+	}
+	if err = normalizeAppStorePackageCompose(app, appVersionDir); err != nil {
+		return err
+	}
+	if err = os.WriteFile(cacheVersionPath, []byte(storeVersion), constant.FilePerm); err != nil {
+		return err
+	}
+	marked, err := appDetailRepo.MarkDownloaded(appDetail)
+	if err != nil {
+		return err
+	}
+	if !marked {
+		return buserr.WithDetail("ErrGetCompose", "application resources changed; retry the operation", nil)
+	}
+	return nil
+}
+
+func normalizeAppStorePackageCompose(app model.App, versionDir string) error {
+	composePath := filepath.Join(versionDir, "docker-compose.yml")
+	content, err := os.ReadFile(composePath)
+	if err != nil {
+		return err
+	}
+	if err := validateAppDetailCompose(content); err != nil {
+		return err
+	}
+	normalized, err := normalizeAppStoreComposeImages(app, content)
+	if err != nil {
+		return err
+	}
+	if string(normalized) == string(content) {
+		return nil
+	}
+	return os.WriteFile(composePath, normalized, constant.FilePerm)
 }
 
 func copyData(task *task.Task, app model.App, appDetail model.AppDetail, appInstall *model.AppInstall, req request.AppInstallCreate) (err error) {
@@ -1408,7 +1503,8 @@ func handleInstalledWithContext(ctx context.Context, appInstallList []model.AppI
 			return nil, err
 		}
 		icon := ""
-		if installed.App.IsLocalApp() || installed.App.IsCustomApp() {
+		if installed.App.IsLocalApp() || installed.App.IsCustomApp() ||
+			(installed.App.Resource == constant.AppResourceRemote && isOfficialAppStoreURL(installed.App.Icon)) {
 			icon = appicon.RemoteURL(installed.App.Icon)
 		}
 		if sync && appInstallOperationPending(installed.Status) {
@@ -1848,9 +1944,6 @@ func getMajorVersion(version string) string {
 }
 
 func ignoreUpdate(installed model.AppInstall) bool {
-	if !installed.App.IsLocalApp() && !installed.App.IsCustomApp() {
-		return true
-	}
 	if installed.App.Type == "php" || installed.Status == constant.StatusInstalling {
 		return true
 	}
@@ -2129,7 +2222,7 @@ func removeComposeServiceImages(composeMap map[string]interface{}) {
 	}
 }
 
-func getAppVersions(key string, details []model.AppDetail) []string {
+func getAppVersions(app model.App, details []model.AppDetail) []string {
 	var (
 		versionsRaw []string
 		versions    []string
@@ -2137,12 +2230,15 @@ func getAppVersions(key string, details []model.AppDetail) []string {
 	hasLatest := false
 	latestVersion := ""
 	for _, detail := range details {
-		if key != "mssql" && strings.Contains(detail.Version, "latest") {
+		if app.Resource == constant.AppResourceRemote && detail.Status != constant.AppNormal {
+			continue
+		}
+		if app.Key != "mssql" && strings.Contains(detail.Version, "latest") {
 			hasLatest = true
 			latestVersion = detail.Version
 			continue
 		}
-		if key == "openresty" && !common.CompareAppVersion(detail.Version, "1.27") {
+		if app.Key == "openresty" && !common.CompareAppVersion(detail.Version, "1.27") {
 			continue
 		}
 		versionsRaw = append(versionsRaw, detail.Version)

@@ -13,15 +13,28 @@ import (
 
 func ensureAppDetailCompose(app model.App, detail *model.AppDetail) error {
 	if strings.TrimSpace(detail.DockerCompose) != "" && validateAppDetailCompose([]byte(detail.DockerCompose)) == nil {
-		return nil
+		content, err := normalizeAppStoreComposeImages(app, []byte(detail.DockerCompose))
+		if err != nil {
+			return buserr.WithDetail("ErrGetCompose", err.Error(), err)
+		}
+		if string(content) == detail.DockerCompose {
+			return nil
+		}
+		return cacheAppDetailCompose(detail, content)
 	}
 	var content []byte
 	var err error
 	if app.IsLocalApp() || app.IsCustomApp() {
 		content, err = os.ReadFile(filepath.Join(app.GetAppResourcePath(), detail.Version, "docker-compose.yml"))
 	} else {
-		return errRemoteAppSourceDisabled
+		if err = downloadApp(app, *detail, nil, nil); err == nil {
+			content, err = os.ReadFile(filepath.Join(app.GetAppResourcePath(), detail.Version, "docker-compose.yml"))
+		}
 	}
+	if err != nil {
+		return buserr.WithDetail("ErrGetCompose", err.Error(), err)
+	}
+	content, err = normalizeAppStoreComposeImages(app, content)
 	if err != nil {
 		return buserr.WithDetail("ErrGetCompose", err.Error(), err)
 	}

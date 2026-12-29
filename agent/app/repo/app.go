@@ -20,6 +20,7 @@ type IAppRepo interface {
 	GetRecommend() DBOption
 	WithResource(resource string) DBOption
 	WithLocalAndCustom() DBOption
+	WithSupportedResources() DBOption
 	WithByLikeName(name string) DBOption
 	WithKeyIn(keys []string) DBOption
 	WithArch(arch string) DBOption
@@ -95,6 +96,12 @@ func (a AppRepo) WithResource(resource string) DBOption {
 func (a AppRepo) WithLocalAndCustom() DBOption {
 	return func(g *gorm.DB) *gorm.DB {
 		return g.Where("resource IN ?", []string{constant.AppResourceLocal, constant.AppResourceCustom})
+	}
+}
+
+func (a AppRepo) WithSupportedResources() DBOption {
+	return func(g *gorm.DB) *gorm.DB {
+		return g.Where("resource IN ?", []string{constant.AppResourceRemote, constant.AppResourceLocal, constant.AppResourceCustom})
 	}
 }
 
